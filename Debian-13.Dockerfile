@@ -9,6 +9,7 @@ ARG ENABLE_binfmt_ARG
 ARG ENABLE_yj_ARG
 ARG ENABLE_mesa_ARG
 ARG GPU_VENDOR_ARG=qualcomm
+ARG PANVK_GLIBC_ARG=true
 ARG ENABLE_kfgj_ARG
 ARG ENABLE_zip_ARG
 ARG ENABLE_docker_ARG
@@ -19,13 +20,37 @@ ARG ENABLE_systemd257_ARG
 ARG USERNAME
 ARG ANLAND_RELEASE_REPOSITORY=Goldzxcbug/droidspaces-package
 ARG ANLAND_PACKAGE_REVISION=unknown
-ARG ANLAND_MAJOR_ARG=6
 # anland release tag；ANLAND6_XWAYLAND=0 用发行版自带 Xwayland（高通/MTK 通用）
 ARG ANLAND6_VERSION=6.2
 ARG ANLAND6_XWAYLAND=0
 ######################################################
 
 ENV DEBIAN_FRONTEND=noninteractive
+
+# APT mirror. The debian:trixie base image points at http://deb.debian.org,
+# which is not reachable from every network the image is used on (on a mainland
+# China connection it times out, so every apt step fails). Rewrite the URIs to a
+# mirror that is, and pass --build-arg APT_MIRROR=http://deb.debian.org/debian
+# to opt back out.
+#
+# Two-stage mirroring (zh images): APT_MIRROR decides where the BUILD downloads
+# packages from, APT_MIRROR_FINAL decides what the SHIPPED image's sources end
+# up pointing at. CI passes APT_MIRROR=deb.debian.org because runners are not in
+# China — with the old single-arg scheme every CI build hauled the full KDE/Qt6
+# tree (~500 packages) from mirrors.aliyun.com across the Pacific. en builds
+# leave APT_MIRROR_FINAL empty and ship the upstream CDN; the default rewrites
+# back to the China mirror so zh images keep the user-facing aliyun experience
+# that local builds have always produced.
+ARG APT_MIRROR=http://mirrors.aliyun.com/debian
+ARG APT_MIRROR_FINAL=http://mirrors.aliyun.com/debian
+
+RUN if [ -n "${APT_MIRROR}" ]; then \
+        for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do \
+            if [ -f "$f" ]; then \
+                sed -i "s|http://deb.debian.org/debian|${APT_MIRROR}|g" "$f"; \
+            fi; \
+        done; \
+    fi
 
 # 启用 APT 并行连接、HTTP(S) pipeline 和下载重试
 RUN printf '%s\n' \
@@ -66,23 +91,20 @@ COPY scripts/bashrc.sh /etc/profile.d/ds-aliases.sh
 # 通用 Droidspaces USB Manager 安装器
 COPY scripts/install-usb-manager.sh /usr/local/sbin/install-droidspaces-usb-manager
 COPY scripts/systemd257.sh /usr/local/sbin/systemd257
-COPY scripts/tui/install-anland-kde.sh /usr/local/sbin/install-anland-kde
-COPY scripts/tui/install-anland-gnome.sh /usr/local/sbin/install-anland-gnome
 COPY scripts/tui/install-anland-next.sh /usr/local/sbin/install-anland-next
-COPY scripts/tui/install-anland-niri.sh /usr/local/sbin/install-anland-niri
-COPY scripts/tui/install-anland-hyprland.sh /usr/local/sbin/install-anland-hyprland
-COPY scripts/tui/install-anland-mango.sh /usr/local/sbin/install-anland-mango
-COPY scripts/tui/install-anland-denial.sh /usr/local/sbin/install-anland-denial
-COPY scripts/install-anland-desktop.sh /usr/local/sbin/install-anland-desktop
 COPY scripts/tui/install-anland6.sh /usr/local/sbin/install-anland6
-COPY scripts/configure-anland6-env.sh /usr/local/sbin/configure-anland6-env
 COPY scripts/tui/install-mesa.sh /usr/local/sbin/install-mesa
 COPY scripts/tui/configure-gpu.sh /usr/local/sbin/configure-gpu
 COPY scripts/tui/install-hangover-wine.sh /usr/local/sbin/install-hangover-wine
 COPY scripts/tui/install-winefonts.sh /usr/local/sbin/install-winefonts
+COPY scripts/tui/install-steam.sh /usr/local/sbin/install-steam
+COPY scripts/tui/anland-apps /usr/local/bin/anland-apps
+COPY scripts/tui/anland-osk.c /usr/local/share/anland-osk/anland-osk.c
 COPY scripts/tui/droidspaces-tui.sh /usr/local/bin/droidspaces-tui
 COPY scripts/tui/droidspaces-gpu.sh /usr/local/bin/droidspaces-gpu
 COPY scripts/hybris/setup-mali-hybris.sh /usr/local/sbin/setup-mali-hybris
+COPY scripts/tui/install-panvk.sh /usr/local/sbin/install-panvk
+COPY scripts/tui/build-panvk-glibc.sh /usr/local/sbin/build-panvk-glibc
 COPY scripts/hybris/ /usr/local/share/mali-hybris/
 COPY scripts/install-desktop.sh /usr/local/sbin/install-desktop
 COPY scripts/configure-desktop.sh /usr/local/sbin/configure-desktop
@@ -97,19 +119,21 @@ RUN if [ "$DISPLAY_BACKEND" = "anland-wayland" ]; then \
 
 # anland 音频桥接：容器 PipeWire 直连主机 PulseAudio（原生 PipeWire 客户端）
 COPY scripts/etc/pipewire/pipewire.conf.d/anland-pulse-tunnel.conf /tmp/anland-pulse-tunnel.conf
+COPY scripts/etc/pipewire/pipewire.conf /tmp/anland-pipewire.conf
 COPY scripts/etc/systemd/user/anland-audio-watch.service /tmp/anland-audio-watch.service
 COPY scripts/anland-audio-watch /tmp/anland-audio-watch
 RUN if [ "$DISPLAY_BACKEND" = "anland-wayland" ]; then \
         install -D -m 0644 /tmp/anland-pulse-tunnel.conf /etc/pipewire/pipewire.conf.d/anland-pulse-tunnel.conf; \
+        install -D -m 0644 /tmp/anland-pipewire.conf /etc/pipewire/pipewire.conf; \
         install -D -m 0755 /tmp/anland-audio-watch /usr/local/lib/anland/anland-audio-watch; \
         install -D -m 0644 /tmp/anland-audio-watch.service /usr/lib/systemd/user/anland-audio-watch.service; \
         install -d -m 0755 /etc/systemd/user/default.target.wants; \
         ln -sfn /usr/lib/systemd/user/anland-audio-watch.service /etc/systemd/user/default.target.wants/anland-audio-watch.service; \
     fi && \
-    rm -f /tmp/anland-pulse-tunnel.conf /tmp/anland-audio-watch /tmp/anland-audio-watch.service
+    rm -f /tmp/anland-pulse-tunnel.conf /tmp/anland-pipewire.conf /tmp/anland-audio-watch /tmp/anland-audio-watch.service
 
 # 赋予相关脚本可执行权限
-RUN chmod +x /usr/local/bin/download-firmware /etc/profile.d/ds-aliases.sh /usr/local/sbin/install-anland-* /usr/local/sbin/install-anland6 /usr/local/sbin/install-mesa /usr/local/sbin/configure-gpu /usr/local/sbin/setup-mali-hybris /usr/local/sbin/install-hangover-wine /usr/local/sbin/install-winefonts /usr/local/sbin/install-desktop /usr/local/sbin/configure-desktop /usr/local/sbin/configure-chrome /usr/local/bin/droidspaces-tui /usr/local/bin/droidspaces-gpu /usr/local/bin/start-desktop-session /usr/local/lib/droidspaces/desktops/*.sh && \
+RUN chmod +x /usr/local/bin/download-firmware /etc/profile.d/ds-aliases.sh /usr/local/sbin/install-anland-next /usr/local/sbin/install-anland6 /usr/local/sbin/install-mesa /usr/local/sbin/configure-gpu /usr/local/sbin/setup-mali-hybris /usr/local/sbin/install-panvk /usr/local/sbin/build-panvk-glibc /usr/local/sbin/install-hangover-wine /usr/local/sbin/install-winefonts /usr/local/sbin/install-steam /usr/local/sbin/install-desktop /usr/local/sbin/configure-desktop /usr/local/sbin/configure-chrome /usr/local/bin/anland-apps /usr/local/bin/droidspaces-tui /usr/local/bin/droidspaces-gpu /usr/local/bin/start-desktop-session /usr/local/lib/droidspaces/desktops/*.sh && \
     ln -s droidspaces-tui /usr/local/bin/dstui && \
     ln -s droidspaces-tui /usr/local/bin/ds-tui
 
@@ -132,13 +156,6 @@ RUN apt-get update && \
     kmod tzdata tar && \
     /usr/local/sbin/install-desktop "$DESKTOP" && \
     ############################################## Anland Wayland 支持 ################################################
-    # 5.x 才在这里装 patched KWin；6.x 的 anlandx 在 useradd 之后装。
-    if [ "$DISPLAY_BACKEND" = "anland-wayland" ] && [ "${ANLAND_MAJOR_ARG:-6}" != "6" ]; then \
-        echo "--> [开启] 正在安装 $DESKTOP 的 Anland 包 (${ANLAND_PACKAGE_REVISION})..." && \
-        ANLAND_RELEASE_REPOSITORY="$ANLAND_RELEASE_REPOSITORY" \
-        /usr/local/sbin/install-anland-desktop "$DESKTOP" --1 && \
-        echo "--> [开启] $DESKTOP 的 Anland 支持已安装"; \
-    fi && \
     ######################################################################################################
     #输入法 fcitx5 (可选)
     if [ "$ENABLE_srf_ARG" = "true" ]; then \
@@ -198,7 +215,7 @@ RUN sed -i '/en_US.UTF-8/s/^# //' /etc/locale.gen && \
 # 那个脚本会把 ~/.local/bin/anland-session 写进用户家目录。
 # 最早的版本放在 install-desktop 那一步，useradd 还没执行，报「找不到用户」。
 # ---------------------------------------------------------------------------
-RUN if [ "$DISPLAY_BACKEND" = "anland-wayland" ] && [ "${ANLAND_MAJOR_ARG:-6}" = "6" ]; then \
+RUN if [ "$DISPLAY_BACKEND" = "anland-wayland" ]; then \
         echo "--> [开启] 安装 Anland 6.x 会话（anlandx）..." && \
         ANLAND_VERSION="${ANLAND6_VERSION}" ANLAND_XWAYLAND="${ANLAND6_XWAYLAND}" \
         /usr/local/sbin/install-anland6 "$USERNAME" && \
@@ -269,15 +286,18 @@ EOF
     # /opt/hy/inst/lib/libEGL.so 并选择硬件路径；否则它会走 llvmpipe 回退分支。
     if [ "${GPU_VENDOR_ARG:-qualcomm}" = "mediatek" ]; then
         DSHY_BUILD=1 /usr/local/sbin/setup-mali-hybris
+        # glibc-built PanVK works with the stock loader; the NDK zip aborts in
+        # bionic jemalloc inside glibc hosts (see build-panvk-glibc.sh).
+        if [ "${PANVK_GLIBC_ARG:-true}" = "true" ]; then
+            /usr/local/sbin/build-panvk-glibc || { echo "panvk glibc build failed, falling back to NDK zip"; DSHY_BUILD=1 /usr/local/sbin/install-panvk || true; }
+        else
+            DSHY_BUILD=1 /usr/local/sbin/install-panvk
+        fi
     fi
     /usr/local/sbin/configure-gpu "${GPU_VENDOR_ARG:-qualcomm}" \
         "$DISPLAY_BACKEND" "${ENABLE_mesa_ARG:-false}"
     echo 'export XDG_RUNTIME_DIR=/run/user/$(id -u)' >> /home/${USERNAME}/.bashrc
     /usr/local/sbin/configure-desktop "$DESKTOP" "$DISPLAY_BACKEND" "$DESKTOP_AUTOSTART" "$USERNAME"
-    # 6.x：configure-desktop 按 5.x 写了 /etc/environment（ANLAND_SOCKET、
-    # WAYLAND_DISPLAY=wayland-0 等），这里清掉；应用环境交给会话的
-    # ~/.anlandx-env。不是 6.x 时这个脚本什么都不做。
-    /usr/local/sbin/configure-anland6-env
     rm -rf /tmp/droidspaces-start
 EOF_RUN
 
@@ -479,11 +499,25 @@ RUN if [ "$ENABLE_systemd257_ARG" = "true" ]; then \
 
 # 最终清理 APT 包管理器缓存，尽可能缩减镜像层体积
 # 打包前删除仅用于构建的一次性脚本；TUI 和运行时脚本保留。
-RUN rm -f \
+#
+# 先写回国内源：构建期间用的是 APT_MIRROR（CI 传 deb.debian.org 以贴近 runner），
+# 交付给 zh 用户的镜像要指回 APT_MIRROR_FINAL（阿里云），否则国内容器内 apt 超时。
+# en 构建传 APT_MIRROR_FINAL='' 跳过写回，保持上游 CDN。local 构建两个变量都走
+# 默认值（开头写阿里云、结尾原样写回阿里云），镜像内容与旧行为一致。
+RUN if [ -n "${APT_MIRROR_FINAL:-}" ] && [ "${APT_MIRROR_FINAL}" != "${APT_MIRROR}" ]; then \
+        for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do \
+            if [ -f "$f" ]; then \
+                sed -i "s|${APT_MIRROR}|${APT_MIRROR_FINAL}|g; s|http://deb.debian.org/debian|${APT_MIRROR_FINAL}|g" "$f"; \
+            fi; \
+        done; \
+        echo "--> [zh] 交付源已写回 ${APT_MIRROR_FINAL}"; \
+    else \
+        echo "--> [en] 保持构建源 ${APT_MIRROR}"; \
+    fi && \
+    rm -f \
         /usr/local/sbin/configure-chrome \
         /usr/local/sbin/configure-desktop \
         /usr/local/sbin/install-desktop \
-        /usr/local/sbin/install-anland-desktop \
         /usr/local/sbin/install-droidspaces-usb-manager \
         /usr/local/sbin/systemd257 \
         /usr/local/sbin/nosnap && \

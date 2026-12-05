@@ -115,7 +115,7 @@ patched build for a different reason.
 | --- | --- | --- |
 | `module/anland-awl.zip` | **fork, not upstream** | [misaka5202/anland](https://github.com/misaka5202/anland/releases/latest) (latest) |
 | `anland-wayland.apk` | **fork, not upstream** | same |
-| **`anland-shell.apk`** | **patched build, not upstream 1.1** | **[misaka5202/anland-shell v1.1.3](https://github.com/misaka5202/anland-shell/releases/tag/v1.1.3)** |
+| **`anland-shell.apk`** | **patched build, not upstream 1.1** | **[misaka5202/anland-shell](https://github.com/misaka5202/anland-shell/releases/latest)** (latest release) |
 | `anlandx.tar.gz` | **fork** (also baked into this image) | [misaka5202/anland](https://github.com/misaka5202/anland/releases/latest) (latest) |
 
 **Why items 1, 2 and 4 must come from the fork**
@@ -165,7 +165,7 @@ every container shows stopped -> APPS is blocked -> apps never start -> no pictu
 The fix, [SuperTurtleDev/anland-shell#2](https://github.com/SuperTurtleDev/anland-shell/pull/2),
 was opened on **2026-11-13 and is still unmerged**, so no official release carries it.
 
-`v1.1.3` carries two fixes:
+The patched build (latest release above) carries two fixes:
 
 - ask for `show --json` first, fall back to `show --format`, strip ANSI escapes
   before parsing (the upstream PR above, still unmerged);
@@ -209,7 +209,7 @@ shows `no containers defined`.
 > removed** in favour of `show --json`. The old flag prints
 > `Unknown or incomplete option` on stdout while still exiting 0, so every
 > container renders as `stopped` and the app grid refuses to open. Use the
-> patched [v1.1.3 build](https://github.com/misaka5202/anland-shell/releases/tag/v1.1.3);
+> patched [latest release](https://github.com/misaka5202/anland-shell/releases/latest);
 > the upstream fix is [PR #2](https://github.com/SuperTurtleDev/anland-shell/pull/2).
 
 **③ Add the bind mount (required, do not skip).** The daemon publishes its socket
@@ -284,13 +284,6 @@ is enough; it loads automatically on Mali platforms. See the
 `vkms` is not needed: anland 6.x's `waylandbridge` drives `/dev/mali0` directly,
 and rendering and presentation still work with `vkms` removed.
 
-**If you installed the Anland 5.x set instead** (`com.anland.consumer` +
-`anland-daemon` + `/run/display.sock`, with a self-composited KDE/GNOME/
-Hyprland/Niri/Mango/Denial inside the container), that route renders via
-`ANLAND_DRM_DEVICE=/dev/dri/renderD128`. Mali has no DRM render node, so it
-**must enable `vkms`**; `mali_nsfix` does nothing for it. Do not run the 5.x and
-6.x routes at the same time.
-
 ### Starting apps
 
 **Use `anland-shell`; do not start applications by hand inside the container.**
@@ -313,7 +306,7 @@ Four things can go wrong at this step:
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| container shows `stopped` while it actually runs | anland-shell incompatible with Droidspaces ≥7.2.0 | use the [patched build](https://github.com/misaka5202/anland-shell/releases/tag/v1.1.3) |
+| container shows `stopped` while it actually runs | anland-shell incompatible with Droidspaces ≥7.2.0 | use the [latest release](https://github.com/misaka5202/anland-shell/releases/latest) |
 | shows `no containers defined` | app has no root | grant root in your root manager |
 | `APPS` reports `Anlandx not installed` | the container is not running | start it first |
 | tapping an app does nothing | see "When there is no picture" | read the daemon log |
@@ -379,6 +372,41 @@ refused. The GL renderer (`awl_renderer.cpp`, selected by `sc_enabled: 0`) then
 imports the dma-buf directly through `EGL_EXT_image_dma_buf_import`, which
 works. The SurfaceControl compositor (`awl_sc.cpp`) runs the same import but
 does not present the result; the reason is not established.
+
+### Vulkan on MTK: Mesa PanVK on kbase
+
+The MTK variant ships a glibc build of Mesa PanVK on kbase (`/dev/mali0`) —
+Mesa's PanVK port to the phone's Mali kbase driver, prebuilt from
+[panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android)
+v26.3.1 (`build-panvk-glibc.sh` downloads it by default with SHA256 verification).
+It gives Vulkan clients a real-hardware 1.4 path; device names look like
+`Mali-G720-Immortalis MC12`.
+
+**Current load chain** (native glibc, no longer via libhybris):
+
+```text
+glibc app → system libvulkan.so.1 (standard Khronos loader)
+           → /etc/vulkan/icd.d/panvk_g.json
+           → /opt/panvk/libvulkan_panfrost_g.so (glibc prebuilt) → /dev/mali0 (kbase)
+```
+
+Note: the older NDK/bionic mali-panvk (`LIBVULKAN` switch + `android_dlopen`)
+hits a jemalloc TSD abort inside glibc containers and is no longer a delivery
+path. The prebuilt glibc library NEEDEDs `libSPIRV-Tools.so` (distros ship only
+the static `.a`), so a minimal no-op stub satisfies dynamic linking at build time.
+
+Wayland presentation can be used directly by glibc Vulkan clients such as
+Zink/vulkaninfo. The kernel prerequisite matches the GLES path: without
+`mali_nsfix.ko` no GPU context can be created (the upstream "no root" only holds
+for a plain Android app process with no PID namespace).
+
+**Actual rendering policy**: the image defaults GL to softpipe
+(`LIBGL_ALWAYS_SOFTWARE=1`), not hardware. Sustained zink+PanVK rendering under
+box64+wine causes RSS inflation (measured `factorio.exe` at 10 GB) that exhausts
+system memory and triggers a watchdog reboot; the v26.3.1 driver upgrade removes
+DEVICE LOST but cannot fix box64's 32-bit address-space mapping amplification.
+See [x86-on-Android summary §9.4](../x86-on-android-summary.zh.md#94-zink--panvk-硬件路径实测跑通但导致整机看门狗重启2026-11-26).
+PanVK hardware Vulkan is for short probes/verification only, not long-running games.
 
 Verify by capturing the screen twice — while the client is running and again
 after it exits. Capturing once is not enough: a window left behind by a

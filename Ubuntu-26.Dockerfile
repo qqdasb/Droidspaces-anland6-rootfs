@@ -9,6 +9,7 @@ ARG ENABLE_binfmt_ARG
 ARG ENABLE_yj_ARG
 ARG ENABLE_mesa_ARG
 ARG GPU_VENDOR_ARG=qualcomm
+ARG PANVK_GLIBC_ARG=true
 ARG ENABLE_kfgj_ARG
 ARG ENABLE_zip_ARG
 ARG ENABLE_docker_ARG
@@ -20,7 +21,6 @@ ARG ENABLE_systemd257_ARG
 ARG USERNAME
 ARG ANLAND_RELEASE_REPOSITORY=Goldzxcbug/droidspaces-package
 ARG ANLAND_PACKAGE_REVISION=unknown
-ARG ANLAND_MAJOR_ARG=6
 # anland release tag；ANLAND6_XWAYLAND=0 用发行版自带 Xwayland（高通/MTK 通用）
 ARG ANLAND6_VERSION=6.2
 ARG ANLAND6_XWAYLAND=0
@@ -28,12 +28,17 @@ ARG ANLAND6_XWAYLAND=0
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# 启用 APT 并行连接、HTTP(S) pipeline 和下载重试
+# 启用 APT 并行连接与下载重试。
+# 不启用 http pipeline：24.04/26.04 的官方源对深 pipeline 支持不稳，实测会在
+# archive.ubuntu.com 上返回 "Failed to fetch"（重试 4800 秒后仍失败）。同时显式
+# 设置超时，让失败的请求尽快返回并重试，而不是长时间挂在一个连接上。
 RUN printf '%s\n' \
     'Acquire::Queue-Mode "host";' \
-    'Acquire::http::Pipeline-Depth "10";' \
-    'Acquire::https::Pipeline-Depth "10";' \
-    'Acquire::Retries "3";' \
+    'Acquire::http::Pipeline-Depth "5";' \
+    'Acquire::https::Pipeline-Depth "5";' \
+    'Acquire::Retries "5";' \
+    'Acquire::http::Timeout "30";' \
+    'Acquire::https::Timeout "30";' \
     > /etc/apt/apt.conf.d/99parallel-downloads
 
 # 优先复制自定义脚本
@@ -46,23 +51,20 @@ COPY scripts/bashrc.sh /etc/profile.d/ds-aliases.sh
 
 # 通用 Droidspaces USB Manager 安装器
 COPY scripts/install-usb-manager.sh /usr/local/sbin/install-droidspaces-usb-manager
-COPY scripts/tui/install-anland-kde.sh /usr/local/sbin/install-anland-kde
-COPY scripts/tui/install-anland-gnome.sh /usr/local/sbin/install-anland-gnome
 COPY scripts/tui/install-anland-next.sh /usr/local/sbin/install-anland-next
-COPY scripts/tui/install-anland-niri.sh /usr/local/sbin/install-anland-niri
-COPY scripts/tui/install-anland-hyprland.sh /usr/local/sbin/install-anland-hyprland
-COPY scripts/tui/install-anland-mango.sh /usr/local/sbin/install-anland-mango
-COPY scripts/tui/install-anland-denial.sh /usr/local/sbin/install-anland-denial
-COPY scripts/install-anland-desktop.sh /usr/local/sbin/install-anland-desktop
 COPY scripts/tui/install-anland6.sh /usr/local/sbin/install-anland6
-COPY scripts/configure-anland6-env.sh /usr/local/sbin/configure-anland6-env
 COPY scripts/tui/install-mesa.sh /usr/local/sbin/install-mesa
 COPY scripts/tui/configure-gpu.sh /usr/local/sbin/configure-gpu
 COPY scripts/tui/install-hangover-wine.sh /usr/local/sbin/install-hangover-wine
 COPY scripts/tui/install-winefonts.sh /usr/local/sbin/install-winefonts
+COPY scripts/tui/install-steam.sh /usr/local/sbin/install-steam
+COPY scripts/tui/anland-apps /usr/local/bin/anland-apps
+COPY scripts/tui/anland-osk.c /usr/local/share/anland-osk/anland-osk.c
 COPY scripts/tui/droidspaces-tui.sh /usr/local/bin/droidspaces-tui
 COPY scripts/tui/droidspaces-gpu.sh /usr/local/bin/droidspaces-gpu
 COPY scripts/hybris/setup-mali-hybris.sh /usr/local/sbin/setup-mali-hybris
+COPY scripts/tui/install-panvk.sh /usr/local/sbin/install-panvk
+COPY scripts/tui/build-panvk-glibc.sh /usr/local/sbin/build-panvk-glibc
 COPY scripts/hybris/ /usr/local/share/mali-hybris/
 COPY scripts/install-desktop.sh /usr/local/sbin/install-desktop
 COPY scripts/configure-desktop.sh /usr/local/sbin/configure-desktop
@@ -89,7 +91,7 @@ RUN if [ "$DISPLAY_BACKEND" = "anland-wayland" ]; then \
     rm -f /tmp/anland-pulse-tunnel.conf /tmp/anland-audio-watch /tmp/anland-audio-watch.service
 
 # 赋予相关脚本可执行权限
-RUN chmod +x /usr/local/bin/download-firmware /usr/local/sbin/nosnap /etc/profile.d/ds-aliases.sh /usr/local/sbin/install-anland-* /usr/local/sbin/install-anland6 /usr/local/sbin/install-mesa /usr/local/sbin/configure-gpu /usr/local/sbin/setup-mali-hybris /usr/local/sbin/install-hangover-wine /usr/local/sbin/install-winefonts /usr/local/sbin/install-desktop /usr/local/sbin/configure-desktop /usr/local/sbin/configure-chrome /usr/local/bin/droidspaces-tui /usr/local/bin/droidspaces-gpu /usr/local/bin/start-desktop-session /usr/local/lib/droidspaces/desktops/*.sh && \
+RUN chmod +x /usr/local/bin/download-firmware /usr/local/sbin/nosnap /etc/profile.d/ds-aliases.sh /usr/local/sbin/install-anland-next /usr/local/sbin/install-anland6 /usr/local/sbin/install-mesa /usr/local/sbin/configure-gpu /usr/local/sbin/setup-mali-hybris /usr/local/sbin/install-panvk /usr/local/sbin/build-panvk-glibc /usr/local/sbin/install-hangover-wine /usr/local/sbin/install-winefonts /usr/local/sbin/install-steam /usr/local/sbin/install-desktop /usr/local/sbin/configure-desktop /usr/local/sbin/configure-chrome /usr/local/bin/anland-apps /usr/local/bin/droidspaces-tui /usr/local/bin/droidspaces-gpu /usr/local/bin/start-desktop-session /usr/local/lib/droidspaces/desktops/*.sh && \
     ln -s droidspaces-tui /usr/local/bin/dstui && \
     ln -s droidspaces-tui /usr/local/bin/ds-tui
 
@@ -125,13 +127,6 @@ RUN apt-get update && \
     kmod tzdata tar && \
     /usr/local/sbin/install-desktop "$DESKTOP" && \
     ############################################## Anland Wayland 支持 ################################################
-    # 5.x 才在这里装 patched KWin；6.x 的 anlandx 在 useradd 之后装。
-    if [ "$DISPLAY_BACKEND" = "anland-wayland" ] && [ "${ANLAND_MAJOR_ARG:-6}" != "6" ]; then \
-        echo "--> [开启] 正在安装 $DESKTOP 的 Anland 包 (${ANLAND_PACKAGE_REVISION})..." && \
-        ANLAND_RELEASE_REPOSITORY="$ANLAND_RELEASE_REPOSITORY" \
-        /usr/local/sbin/install-anland-desktop "$DESKTOP" --1 && \
-        echo "--> [开启] $DESKTOP 的 Anland 支持已安装"; \
-    fi && \
     ######################################################################################################
     #输入法 fcitx5 (可选)
     if [ "$ENABLE_srf_ARG" = "true" ]; then \
@@ -192,7 +187,7 @@ RUN sed -i '/en_US.UTF-8/s/^# //' /etc/locale.gen && \
 # 那个脚本会把 ~/.local/bin/anland-session 写进用户家目录。
 # 最早的版本放在 install-desktop 那一步，useradd 还没执行，报「找不到用户」。
 # ---------------------------------------------------------------------------
-RUN if [ "$DISPLAY_BACKEND" = "anland-wayland" ] && [ "${ANLAND_MAJOR_ARG:-6}" = "6" ]; then \
+RUN if [ "$DISPLAY_BACKEND" = "anland-wayland" ]; then \
         echo "--> [开启] 安装 Anland 6.x 会话（anlandx）..." && \
         ANLAND_VERSION="${ANLAND6_VERSION}" ANLAND_XWAYLAND="${ANLAND6_XWAYLAND}" \
         /usr/local/sbin/install-anland6 "$USERNAME" && \
@@ -261,6 +256,14 @@ fi
     # /opt/hy/inst/lib/libEGL.so 并选择硬件路径；否则它会走 llvmpipe 回退分支。
     if [ "${GPU_VENDOR_ARG:-qualcomm}" = "mediatek" ]; then
         DSHY_BUILD=1 /usr/local/sbin/setup-mali-hybris
+        # glibc 原生构建的 PanVK（标准 loader 直可用，NDK zip 在 glibc 主机上
+        # 会死在 bionic jemalloc TSD——见 build-panvk-glibc.sh 头注释）。
+        # 关掉时退回 NDK zip 供 hybris LIBVULKAN 用。
+        if [ "${PANVK_GLIBC_ARG:-true}" = "true" ]; then
+            /usr/local/sbin/build-panvk-glibc || { echo "panvk glibc build failed, falling back to NDK zip"; DSHY_BUILD=1 /usr/local/sbin/install-panvk || true; }
+        else
+            DSHY_BUILD=1 /usr/local/sbin/install-panvk
+        fi
     fi
 # GPU 厂商相关的环境变量：高通走 kgsl，MTK 走 libhybris + 厂商 Mali
     /usr/local/sbin/configure-gpu "${GPU_VENDOR_ARG:-qualcomm}" \
@@ -271,10 +274,6 @@ fi
     printf 'd /run/user/%s 0700 %s %s -
 ' "$(id -u ${USERNAME})" "${USERNAME}" "${USERNAME}" > /etc/tmpfiles.d/anland-session.conf
     /usr/local/sbin/configure-desktop "$DESKTOP" "$DISPLAY_BACKEND" "$DESKTOP_AUTOSTART" "$USERNAME"
-    # 6.x：configure-desktop 按 5.x 写了 /etc/environment（ANLAND_SOCKET、
-    # WAYLAND_DISPLAY=wayland-0 等），这里清掉；应用环境交给会话的
-    # ~/.anlandx-env。不是 6.x 时这个脚本什么都不做。
-    /usr/local/sbin/configure-anland6-env
     rm -rf /tmp/droidspaces-start
 EOF_RUN
 
@@ -458,7 +457,6 @@ RUN rm -f \
         /usr/local/sbin/configure-chrome \
         /usr/local/sbin/configure-desktop \
         /usr/local/sbin/install-desktop \
-        /usr/local/sbin/install-anland-desktop \
         /usr/local/sbin/install-droidspaces-usb-manager \
         /usr/local/sbin/systemd257 \
         /usr/local/sbin/nosnap && \

@@ -116,7 +116,7 @@ tar xzf anlandx.tar.gz && bash anlandx/setupanlandx.sh
 | --- | --- | --- |
 | `module/anland-awl.zip` | **改版，非上游**（上游 6.2 输入不可用） | [misaka5202/anland](https://github.com/misaka5202/anland/releases/latest)（最新发布） |
 | `anland-wayland.apk` | 同一个压缩包里 | 同上 |
-| **`anland-shell.apk`** | **补丁版，不要用上游 1.1** | **[misaka5202/anland-shell v1.1.3](https://github.com/misaka5202/anland-shell/releases/tag/v1.1.3)** |
+| **`anland-shell.apk`** | **补丁版，不要用上游 1.1** | **[misaka5202/anland-shell](https://github.com/misaka5202/anland-shell/releases/latest)**（最新发布） |
 | `anlandx.tar.gz` | 本仓库镜像已内置 | — |
 
 
@@ -161,7 +161,7 @@ i18n、以及 IME 合成按键的 evdev 码完整映射（它们恒为 `scanCode
 修复 PR [SuperTurtleDev/anland-shell#2](https://github.com/SuperTurtleDev/anland-shell/pull/2)
 **2026-11-13 就提了，至今未合并**，所以官方 release 里没有修好的包。
 
-补丁版 `v1.1.3` 有两处修复：
+补丁版（上面最新发布）有两处修复：
 
 - 先请求 `show --json`，失败再回退 `show --format`，解析前剥离 ANSI 转义
   （即上面那个上游 PR，至今未合并）；
@@ -214,7 +214,7 @@ pm install -r anland-shell.apk        # com.anland.shell：容器/应用启动�
 > 而 Droidspaces **7.2.0 起改用 `show --json`**，旧参数会报错但仍返回 0，
 > 导致所有容器显示成 `stopped`、应用网格点不开。
 >
-> 用 [`misaka5202/anland-shell v1.1.3`](https://github.com/misaka5202/anland-shell/releases/tag/v1.1.3)
+> 用 [`misaka5202/anland-shell` 的最新发布](https://github.com/misaka5202/anland-shell/releases/latest)
 > 的补丁版（先试 `--json` 再回退）。上游修复见
 > [PR #2](https://github.com/SuperTurtleDev/anland-shell/pull/2)，合并后可换回官方包。
 >
@@ -285,12 +285,6 @@ GPU context —— `dmesg` 报 `Failed to get pid pointer`，用户态是 `eglIn
 不需要 `vkms`：anland 6.x 的 `waylandbridge` 直接使用 `/dev/mali0`，实测卸掉
 `vkms` 后渲染与上屏都正常。
 
-**如果你装的是 Anland 5.x 那一套**（`com.anland.consumer` + `anland-daemon` +
-`/run/display.sock`，容器内跑的是自带合成器的 KDE/GNOME/Hyprland/Niri/Mango/
-Denial），那条路线走 `ANLAND_DRM_DEVICE=/dev/dri/renderD128`；Mali 没有 DRM
-render node，**必须开 `vkms`**，`mali_nsfix` 对它是无效的。5.x 与 6.x 两套
-路由不要同时安装。
-
 ### 启动应用
 
 经 `anland-shell` 启动，不在容器内手动拉起进程。daemon 要求客户端携带完整会话
@@ -306,7 +300,7 @@ anland-shell → 容器 → START → APPS → 应用
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| 容器显示 `stopped`，实际在运行 | anland-shell 与 Droidspaces ≥7.2.0 不兼容 | 换 `v1.1.3` |
+| 容器显示 `stopped`，实际在运行 | anland-shell 与 Droidspaces ≥7.2.0 不兼容 | 换[最新发布](https://github.com/misaka5202/anland-shell/releases/latest) |
 | `no containers defined` | `com.anland.shell` 无 root | 授权 |
 | `APPS` 报 `Anlandx not installed` | 容器未运行 | 先 `START` |
 | 点击无响应 | 见「无画面定位」 | 查 daemon 日志 |
@@ -326,7 +320,7 @@ anland-shell → 容器 → START → APPS → 应用
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
 | `no wayland socket at /run/anland/wayland-0` | 容器无法访问 socket | 补 ③ 绑定挂载 |
-| 容器显示 `stopped`，实际在运行 | anland-shell 与 Droidspaces ≥7.2.0 不兼容 | 换 `v1.1.3` |
+| 容器显示 `stopped`，实际在运行 | anland-shell 与 Droidspaces ≥7.2.0 不兼容 | 换[最新发布](https://github.com/misaka5202/anland-shell/releases/latest) |
 | `no containers defined` | `com.anland.shell` 无 root | 授权 |
 | 窗口列表为 0，daemon 正常 | 客户端未提交首帧 | 查日志分界 |
 | 画面变形 | `scale_mode=0`（Stretch） | 改 `Fit` |
@@ -357,6 +351,37 @@ anland-shell → 容器 → START → APPS → 应用
 由 `sc_enabled: 0` 选中）改用 `EGL_EXT_image_dma_buf_import` 直接导入
 dma-buf，这条路径有效。SurfaceControl 合成器（`awl_sc.cpp`）调用的是同一份
 导入代码，却不呈现结果，原因尚未确定。
+
+### MTK 的 Vulkan：Mesa PanVK on kbase
+
+MTK 变体镜像带一份 glibc 版 Mesa PanVK on kbase（`/dev/mali0`）——Mesa PanVK
+对手机自带 Mali kbase 驱动的移植，预编自
+[panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android) v26.3.1
+（`build-panvk-glibc.sh` 默认下载，SHA256 校验）。它给 Vulkan 客户端提供 1.4
+真硬件路径，设备名如 `Mali-G720-Immortalis MC12`。
+
+**当前加载链**（glibc 原生，不再走 libhybris）：
+
+```text
+glibc 应用 → 系统 libvulkan.so.1（标准 Khronos loader）
+           → /etc/vulkan/icd.d/panvk_g.json
+           → /opt/panvk/libvulkan_panfrost_g.so（glibc 预编）→ /dev/mali0（kbase）
+```
+
+注意区分：旧版 NDK/bionic mali-panvk（`LIBVULKAN` 开关 + `android_dlopen`）在
+glibc 容器里会 jemalloc TSD abort，已不作为交付路径。预编 glibc 库 NEEDED
+`libSPIRV-Tools.so`（发行版只有静态 `.a`），构建时用最小 no-op stub 满足动态链接。
+
+Wayland 上屏可由 Zink/vulkaninfo 这类 glibc Vulkan 客户端直接用；内核前提与
+GLES 路线相同：`mali_nsfix.ko` 缺了建不了 GPU context（上游「免 root」只对普通
+Android 应用进程成立，容器内需要 nsfix）。
+
+**实际渲染策略**：镜像默认 GL 走 softpipe（`LIBGL_ALWAYS_SOFTWARE=1`），不是硬件。
+原因是 zink+PanVK 持续渲染在 box64+wine 下会出现 RSS 膨胀（实测 factorio.exe
+达 10GB）导致整机内存耗尽重启；驱动升级到 v26.3.1 虽消除了 DEVICE LOST，但治不了
+box64 的 32 位地址空间映射放大。详见
+[x86-on-Android 总结 §9.4](x86-on-android-summary.zh.md#94-zink--panvk-硬件路径实测跑通但导致整机看门狗重启2026-11-26)。
+PanVK 硬件 Vulkan 可作短时探针/验证用途，不作游戏长期方案。
 
 验证方式：截两次屏 —— 客户端运行时一次，退出后一次。只截一次不够：先前被
 强杀的客户端留下的窗口会产生假阳性。

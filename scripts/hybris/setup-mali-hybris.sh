@@ -117,6 +117,16 @@ preflight() {
         # 失败难发现得多。
         command -v gcc >/dev/null 2>&1 || warn "构建镜像暂无 gcc，将由 build_libhybris 安装"
         command -v make >/dev/null 2>&1 || warn "构建镜像暂无 make，将由 build_libhybris 安装"
+        # VNDK 必须在这里就给默认值：build_libhybris 的命令串是双引号
+        # heredoc，$VNDK 由本（外层）shell 展开，set -u 下未定义会在展开处
+        # 直接中止脚本——构建机上没有 /apex，探测永远走 else 分支。
+        VNDK="$(ls /apex 2>/dev/null | grep -o 'com\.android\.vndk\.v[0-9]*' | head -1 || true)"
+        if [ -n "$VNDK" ]; then
+            ok "VNDK: $VNDK"
+        else
+            warn "构建机无 VNDK apex，按 v34 假设"
+            VNDK="com.android.vndk.v34"
+        fi
         ok "build 模式（依赖由 build_libhybris 安装）"
         return 0
     fi
@@ -222,21 +232,55 @@ build_libhybris() {
     fi
 
     in_target "
+        # 编译依赖按发行版自装：构建镜像的基础包里没有 autotools，而这段
+        # 在 Debian/Ubuntu/Fedora/Arch 四系镜像里都会跑。
         export DEBIAN_FRONTEND=noninteractive
-        apt-get install -y -q autoconf automake autopoint libtool pkg-config build-essential git \
-            libwayland-dev libwayland-egl-backend-dev wayland-protocols libegl-dev libgles-dev \
-            libdrm-dev libvulkan-dev libgbm-dev >/dev/null 2>&1 || true
+        if command -v apt-get >/dev/null 2>&1; then
+            apt-get install -y -q autoconf automake autopoint libtool pkg-config build-essential git \
+                libwayland-dev libwayland-egl-backend-dev wayland-protocols libegl-dev libgles-dev \
+                libdrm-dev libvulkan-dev libgbm-dev >/dev/null 2>&1 || true
+        elif command -v dnf >/dev/null 2>&1; then
+            dnf install -y -q autoconf automake libtool pkgconf-pkg-config gcc gcc-c++ make git \
+                libwayland-devel wayland-devel wayland-protocols-devel \
+                mesa-libEGL-devel mesa-libGLES-devel libdrm-devel mesa-vulkan-devel mesa-libgbm-devel >/dev/null 2>&1 || true
+        elif command -v pacman >/dev/null 2>&1; then
+            pacman -S --noconfirm --needed base-devel git wayland wayland-protocols \
+                libglvnd libdrm mesa >/dev/null 2>&1 || true
+        fi
         mkdir -p $HY_ROOT && cd $HY_ROOT
         [ -d android-headers ] || git clone --depth 1 -b herrie/halium-14.0 https://github.com/Halium/android-headers >/dev/null 2>&1
         [ -d dhy ] || git clone --depth 1 -b feature/mali-desktop https://github.com/ravindu644/libhybris dhy >/dev/null 2>&1
         cd $HY_ROOT/dhy/hybris || exit 1
-        ./autogen.sh >/dev/null 2>&1
-        ./configure --prefix=$HY_ROOT/inst --enable-arch=arm64 --enable-wayland --enable-lindroid-drm \
-            --enable-mali-quirks --enable-debug --enable-property-cache=no \
-            --with-android-headers=$HY_ROOT/android-headers \
-            --with-default-hybris-ld-library-path=/vendor/lib64/egl:/vendor/lib64:/system/lib64:/apex/$VNDK/lib64 >/dev/null 2>&1
-        make -j\"\$(nproc)\" CFLAGS='-O1 -g -DDEBUG' CXXFLAGS='-O1 -g -DDEBUG' >/dev/null 2>&1 || true
-        make -k install >/dev/null 2>&1 || true
+        # 上报验证过的 vulkan.c（ICD fallback + glibc: 后端），见 patch-vulkan-icd.sh。
+        # 资产目录：镜像里是 /usr/local/share/mali-hybris，脚本直跑时是脚本目录。
+        ASSETS=/usr/local/share/mali-hybris
+        [ -d \"\$ASSETS\" ] || ASSETS=$(cd "$(dirname "$0")" && pwd)
+        sh \"\$ASSETS/patch-vulkan-icd.sh\" HY=$HY_ROOT || true
+        SHIM_INC=
+        [ -f \"\$ASSETS/ndk_shim.h\" ] && SHIM_INC=\"-include \$ASSETS/ndk_shim.h\"
+        # autotools 三步的输出全部留档：失败时 RUN 会继续走到 configure-gpu 的
+        # 软渲染回退，构建看起来仍然全绿——有日志才能事后追因。
+        {
+            # AOSP 头文件带 clang 的 _Nonnull/_Nullable 注解，gcc 不认识；
+            # 定义成空宏让四系发行版的 gcc 都能编（与测试程序无关，核心库
+            # 引的同一批头）。
+            ./autogen.sh
+            ./configure --prefix=$HY_ROOT/inst --enable-arch=arm64 --enable-wayland --enable-lindroid-drm \
+                --enable-mali-quirks --enable-debug --enable-property-cache=no \
+                --with-android-headers=$HY_ROOT/android-headers \
+                --with-default-hybris-ld-library-path=/vendor/lib64/egl:/vendor/lib64:/system/lib64:/apex/$VNDK/lib64 \
+                CFLAGS=\"-O1 -g -DDEBUG -D_Nonnull= -D_Nullable= \$SHIM_INC\" \
+                CXXFLAGS=\"-O1 -g -DDEBUG -D_Nonnull= -D_Nullable= \$SHIM_INC\"
+            make -j\"\$(nproc)\"
+            make -k install
+        } > $HY_ROOT/build.log 2>&1 || true
+        # tests/ 子目录（test_hwcomposer 等）编不过时 install-recursive 会半途
+        # 中止——核心库可能已在/也可能不在 inst/lib。直接从构建树兜底拷一遍，
+        # 与 autotools 的 install 等价（.libs/ 就是最终产物；libEGL 在 egl/，
+        # libvulkan 在 vulkan/，platform so 由下面两个循环单独处理）。
+        for f in $HY_ROOT/dhy/hybris/*/.libs/lib*.so*; do
+            [ -e \"\$f\" ] && cp -f \"\$f\" $HY_ROOT/inst/lib/ 2>/dev/null || true
+        done
         for f in $HY_ROOT/dhy/hybris/egl/platforms/*/.libs/eglplatform_*.so; do
             [ -e \"\$f\" ] && cp -f \"\$f\" $HY_ROOT/inst/lib/
         done
@@ -244,7 +288,11 @@ build_libhybris() {
             [ -e \"\$f\" ] && cp -f \"\$f\" $HY_ROOT/inst/lib/
         done
         test -e $HY_ROOT/inst/lib/libEGL.so
-    " || { warn "libhybris 构建失败，检查容器内 $HY_ROOT/dhy/hybris 的 make 输出"; return 1; }
+    " || {
+        warn "libhybris 构建失败，$HY_ROOT/build.log 尾部："
+        tail -40 $HY_ROOT/build.log 2>/dev/null | sed 's/^/    /' >&2 || true
+        return 1
+    }
 
     ok "libhybris 已就绪: $HY_ROOT/inst/lib"
 }

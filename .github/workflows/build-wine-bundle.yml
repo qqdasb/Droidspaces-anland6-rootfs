@@ -1,0 +1,317 @@
+# Bundle x86_64 Wine + DXVK for the on-device container.
+#
+# Step 2 of the container plan needs a Windows layer that runs under box64. Doing
+# that on the device means pulling libwine:amd64 (205 MB) plus a 181-package
+# dependency tree over a link that drops long before finishing. The runner is
+# x86_64, so it downloads and unpacks at datacentre speed, and — more useful — it
+# can run the result natively to prove the bundle works before it ships.
+#
+# Output is a plain rootfs overlay: absolute paths, so the device just extracts it
+# into / inside the container.
+name: Build wine bundle for the container
+
+on:
+  workflow_dispatch:
+    inputs:
+      wine_release:
+        description: DXVK release tag (empty = latest)
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    name: Wine x86_64 + DXVK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # wine64 pulls roughly 200 MB from the archive and runner throughput to it
+      # varies wildly — the same install has taken both two minutes and over
+      # twenty. Keep the downloaded debs so a rerun after a workflow edit does not
+      # pay for them again. actions/cache restores here and saves on completion.
+      - name: Restore the apt download cache
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/apt/archives
+          key: apt-wine-${{ runner.os }}-v1
+
+      - name: Install wine and a cross compiler for the self-test
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o Acquire::Retries=5
+          # Only the x86_64 target is needed. The wine and mingw-w64 metapackages
+          # each drag in a full i686 toolchain as well.
+          sudo apt-get install -y --no-install-recommends \
+            wine64 gcc-mingw-w64-x86-64 unzip
+          wine64 --version
+
+      # The whole point of building this here: the runner is x86_64, so the exact
+      # binaries we are about to ship can be executed before shipping them.
+      - name: Prove wine runs a real Windows binary on this runner
+        run: |
+          set -euo pipefail
+          cat > /tmp/hello.c <<'EOF'
+          #include <stdio.h>
+          int main(void) {
+              unsigned long acc = 0;
+              for (unsigned long i = 0; i < 1000000UL; i++) acc += i ^ (acc >> 3);
+              printf("hello from a Windows PE, acc=%lu\n", acc);
+              return 0;
+          }
+          EOF
+          x86_64-w64-mingw32-gcc -O1 /tmp/hello.c -o /tmp/hello.exe
+          file /tmp/hello.exe
+          # wine refuses to create its prefix in a directory it does not own, and
+          # /tmp on a runner belongs to root, so use the runner's own temp dir.
+          export WINEPREFIX="$RUNNER_TEMP/wineprefix" WINEDEBUG=-all
+          wine64 /tmp/hello.exe 2>&1 | tail -5
+          echo "self-test: wine executed a Windows PE"
+
+      - name: Collect the wine payload
+        run: |
+          set -euo pipefail
+          STAGE=/tmp/stage
+          mkdir -p "$STAGE"
+
+          # A per-file bash loop over the wine packages takes tens of thousands of
+          # process spawns and stalls the job; hand the filtered list to tar so it
+          # happens in one pass.
+          # Each dpkg -L is guarded: a package that is not installed exits non-zero,
+          # and inside a brace group under set -e that aborts the whole step with no
+          # output at all.
+          { dpkg -L wine64 || true; dpkg -L libwine || true; dpkg -L wine || true; dpkg -L wine-common || true; } 2>/dev/null > /tmp/allpaths.txt
+          grep -vE '^(/usr/share/(doc|man|lintian|locale)/|\.\.?$)' /tmp/allpaths.txt > /tmp/f1.txt
+          grep -vE '\.(a|la)$' /tmp/f1.txt > /tmp/f2.txt
+          grep -vE '/wine/(i386|i386-windows|i386-unix)' /tmp/f2.txt > /tmp/f3.txt
+          grep -v '^/usr/lib/wine/i386' /tmp/f3.txt | sort -u > /tmp/filelist.raw
+          while IFS= read -r f; do [ -e "$f" ] && echo "$f"; done < /tmp/filelist.raw > /tmp/filelist.txt
+
+          echo "files to stage: $(wc -l < /tmp/filelist.txt)"
+
+          # The staging tree came out with no launcher and no libwine at all, so the
+          # package names assumed above are wrong. Print what is actually installed
+          # and where its files are, rather than guessing again.
+          echo "--- installed wine packages ---"
+          dpkg -l | awk '/^ii/ && /wine/ {print "  " $2 " " $3}' || true
+          echo "--- those packages own these launcher/libwine files ---"
+          for p in $(dpkg -l | awk '/^ii/ && /wine/ {print $2}'); do
+            dpkg -L "$p" 2>/dev/null | grep -E '(/wine64$|/wine$|libwine\.so)' || true
+          done | sort -u | head -12
+          tar -cf - --no-recursion -T /tmp/filelist.txt 2>/dev/null | tar -xf - -C "$STAGE"
+          echo "--- staged size by subtree ---"
+          du -sh "$STAGE"
+          for d in usr/bin usr/lib usr/share opt; do
+            [ -e "$STAGE/$d" ] && du -sh "$STAGE/$d" 2>/dev/null
+          done
+          echo "--- wine dll dirs ---"
+          du -sh "$STAGE"/usr/lib/x86_64-linux-gnu/wine/* 2>/dev/null | sort -hr | head -6
+          echo "--- launcher and libwine, wherever they landed ---"
+          find "$STAGE" -maxdepth 5 -name 'wine64' 2>/dev/null | head -5 || true
+          find "$STAGE" -maxdepth 5 -name 'wine' 2>/dev/null | head -5 || true
+          find "$STAGE" -maxdepth 5 -name 'libwine.so*' 2>/dev/null | head -5 || true
+          echo "--- staged usr/bin ---"
+          ls -l "$STAGE/usr/bin" 2>/dev/null | head -12 || true
+
+          # Anything wine's own binaries need that is not in a base image is listed
+          # rather than bundled: box64 wraps host libraries, so an x86_64 copy is
+          # usually the wrong answer. Never let this abort the build - ldd exits
+          # non-zero on unresolved symbols and pipefail would take the step down.
+          # Resolve every DT_NEEDED of the unix-side wine modules: a single missing
+          # soname stops wine dead at dlopen, and finding them one per CI run is
+          # far too slow. Anything unresolved that is not a glibc base library gets
+          # reported here.
+          echo "--- unresolved dependencies of the wine unix modules ---"
+          : > /tmp/needed.txt
+          for so in "$STAGE"/usr/lib/x86_64-linux-gnu/wine/x86_64-unix/*.so; do
+            [ -e "$so" ] || continue
+            readelf -d "$so" 2>/dev/null | awk '/NEEDED/{gsub(/[\[\]]/,"",$5); print $5}'
+          done | sort -u > /tmp/needed.txt
+          echo "  distinct sonames: $(wc -l < /tmp/needed.txt)"
+          missing=0
+          while IFS= read -r lib; do
+            [ -n "$lib" ] || continue
+            case "$lib" in
+              libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|libresolv.so.2|libutil.so.1|ld-linux-x86-64.so.2) continue ;;
+            esac
+            if ! find "$STAGE" /usr/lib/x86_64-linux-gnu -name "$lib" 2>/dev/null | head -1 | grep -q .; then
+              echo "  MISSING $lib"
+              missing=$((missing + 1))
+            fi
+          done < /tmp/needed.txt
+          echo "  unresolved: $missing"
+
+          # Copy the non-base libraries the modules need into the staging tree.
+          # They resolve on the runner because apt installed them there, but a
+          # dependency the bundle does not carry is still missing on the device.
+          echo "--- pulling non-base dependencies into the payload ---"
+          while IFS= read -r lib; do
+            [ -n "$lib" ] || continue
+            case "$lib" in
+              libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|libresolv.so.2|libutil.so.1|ld-linux-x86-64.so.2) continue ;;
+            esac
+            src=$(find /usr/lib/x86_64-linux-gnu -maxdepth 1 -name "$lib" 2>/dev/null | head -1)
+            if [ -n "$src" ]; then
+              mkdir -p "$STAGE/usr/lib/x86_64-linux-gnu"
+              # -L: these sonames are symlinks to versioned files, and copying the
+              # link alone leaves a dangling entry that tar then drops.
+              cp -L "$src" "$STAGE/usr/lib/x86_64-linux-gnu/" 2>/dev/null || true
+              echo "  bundled $lib"
+            fi
+          done < /tmp/needed.txt
+          echo "--- staged size after dependency bundling ---"
+          du -sh "$STAGE"
+
+      - name: Fetch DXVK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag='${{ inputs.wine_release }}'
+          if [ -z "$tag" ]; then
+            tag=$(curl -fsSL https://api.github.com/repos/doitsujin/dxvk/releases/latest \
+                  | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')
+          fi
+          echo "DXVK $tag"
+          url=$(curl -fsSL "https://api.github.com/repos/doitsujin/dxvk/releases/tags/$tag" \
+                | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next((a["browser_download_url"] for a in d["assets"] if a["name"].endswith(".tar.gz")), ""))')
+          [ -n "$url" ] || { echo "::error::no DXVK tarball in release $tag"; exit 1; }
+          curl -fsSL --retry 3 -o /tmp/dxvk.tar.gz "$url"
+          # -tzf into head closes the pipe early, and tar then dies writing to a
+          # closed stdout; under pipefail that fails the step. List to a file and
+          # read the head of it instead.
+          tar -tzf /tmp/dxvk.tar.gz > /tmp/dxvk-list.txt
+          head -12 /tmp/dxvk-list.txt
+          mkdir -p /tmp/dxvk && tar -xzf /tmp/dxvk.tar.gz -C /tmp/dxvk --strip-components=1
+          ls -l /tmp/dxvk/x64/ 2>/dev/null || ls -R /tmp/dxvk | head -20
+
+      - name: Stage DXVK dlls
+        run: |
+          set -euo pipefail
+          STAGE=/tmp/stage
+          D=/tmp/stage/opt/dxvk/x64
+          mkdir -p "$D"
+          # d3d9/d3d10core/d3d11/dxgi are what the D3D path needs; nothing else.
+          for dll in d3d9.dll d3d10core.dll d3d11.dll dxgi.dll; do
+            if [ -f "/tmp/dxvk/x64/$dll" ]; then
+              cp -a "/tmp/dxvk/x64/$dll" "$D/"
+              echo "  ok   $dll"
+            else
+              echo "::error::missing /tmp/dxvk/x64/$dll"; exit 1
+            fi
+          done
+          # Confirm they are Windows DLLs, not ELF: wine loads them as PE.
+          for f in "$D"/*.dll; do
+            file -b "$f" | grep -qi 'PE32\|MS-DOS' || { echo "::error::$f is not a PE image"; exit 1; }
+          done
+          echo "DXVK dlls staged"
+
+      # Layer the output: the full payload is 191 MB compressed and the link to
+      # the device drops long before that, but verifying that box64 can start wine
+      # at all needs almost none of it. The 589 MB of builtin PE dlls are only
+      # touched once a program actually runs, so a minimal bundle isolates the
+      # launcher, the unix side and wineserver.
+      - name: Pack a minimal bundle for first-contact testing
+        run: |
+          set -euo pipefail
+          STAGE=/tmp/stage
+          MINI=/tmp/mini
+          rm -rf "$MINI"; mkdir -p "$MINI"
+          # Relative, so the overlay lands at usr/... rather than nested under the
+          # staging path.
+          #
+          # Select by path pattern, not by package: Ubuntu's wine 10 ships no
+          # /usr/bin/wine64 and no libwine.so at all. The real entry point is
+          # /usr/lib/x86_64-linux-gnu/wine/wine, and wine64 on PATH comes from the
+          # alternatives machinery, so package ownership tells us nothing useful.
+          mkdir -p "$MINI/usr/bin" "$MINI/usr/lib/x86_64-linux-gnu/wine"
+          for f in "$STAGE"/usr/bin/*wine*; do
+            [ -e "$f" ] && cp -a "$f" "$MINI/usr/bin/" || true
+          done
+          # The unix half plus wineserver, and the launcher itself. Everything under
+          # x86_64-windows is the 589 MB PE tree and is deliberately left out.
+          W=usr/lib/x86_64-linux-gnu
+          for d in x86_64-unix wineserver wine; do
+            [ -e "$STAGE/$W/wine/$d" ] && cp -a "$STAGE/$W/wine/$d" "$MINI/$W/wine/"
+          done
+          cp -a "$STAGE/$W"/libwine.so* "$MINI/$W/" 2>/dev/null || true
+          # The non-base libraries collected above, minus the multimedia stack that
+          # only matters for audio/video playback. libunwind is mandatory: ntdll.so
+          # will not dlopen without it.
+          for so in "$STAGE/$W"/*.so*; do
+            [ -e "$so" ] || continue
+            case "$(basename "$so")" in
+              libavcodec*|libavformat*|libavutil*|libgst*|libgphoto2*|libglib*|libgobject*) continue ;;
+            esac
+            cp -L "$so" "$MINI/$W/" 2>/dev/null || true
+          done
+          [ -d "$STAGE/usr/share/wine" ] && mkdir -p "$MINI/usr/share" && \
+            cp -a "$STAGE/usr/share/wine" "$MINI/usr/share/" || true
+          du -sh "$MINI"
+          # The overlay must carry absolute rootfs paths, not the staging prefix.
+          if [ ! -d "$MINI/usr/lib" ]; then
+            echo "::error::minimal payload is not rooted correctly"
+            find "$MINI" -maxdepth 3 -type d | head
+            exit 1
+          fi
+          cd "$MINI"
+          tar --zstd -cf "$GITHUB_WORKSPACE/wine-mini.tar.zst" .
+          cd "$GITHUB_WORKSPACE"
+          ls -lh wine-mini.tar.zst
+          echo "mini=$(stat -c%s wine-mini.tar.zst)" >> "$GITHUB_ENV"
+
+      - name: Write a manifest and pack
+        run: |
+          set -euo pipefail
+          STAGE=/tmp/stage
+          {
+            echo "wine bundle for the x86_64-on-ARM container"
+            echo "wine: $(wine64 --version 2>/dev/null || wine --version 2>/dev/null)"
+            echo "dxvk: $(ls /tmp/stage/opt/dxvk/x64 | tr '\n' ' ')"
+            echo
+            echo "extract inside the container with:"
+            echo "  tar -xzf wine-bundle.tar.zst -C /"
+            echo
+            echo "the Windows layer is x86_64; box64 emulates it and wraps the"
+            echo "host aarch64 libvulkan, so no x86_64 Vulkan driver is needed."
+          } > "$STAGE/MANIFEST.txt"
+
+          cd "$STAGE"
+          tar --zstd -cf "$GITHUB_WORKSPACE/wine-bundle.tar.zst" .
+          cd "$GITHUB_WORKSPACE"
+          ls -lh wine-bundle.tar.zst
+          echo "size=$(stat -c%s wine-bundle.tar.zst)" >> "$GITHUB_ENV"
+          sha256sum wine-bundle.tar.zst > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Report size
+        run: |
+          echo "full bundle:  $((size / 1024 / 1024)) MB"
+          echo "mini bundle:  $((mini / 1024 / 1024)) MB (first-contact test only)"
+          if [ "$size" -gt 209715200 ]; then
+            echo "::warning::bundle exceeds 200 MB; consider trimming wine dlls"
+          fi
+
+      # Separate artifacts: the mini bundle is 2.4 MB and exists so the first
+      # contact test needs nothing more, while the full payload is 191 MB. Bundled
+      # together, fetching the small one would mean pulling the large one.
+      - name: Upload the minimal bundle
+        uses: actions/upload-artifact@v6
+        with:
+          name: wine-mini-x86_64
+          path: wine-mini.tar.zst
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload the full bundle
+        uses: actions/upload-artifact@v6
+        with:
+          name: wine-bundle-x86_64
+          path: |
+            wine-bundle.tar.zst
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
